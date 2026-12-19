@@ -1,0 +1,324 @@
+name: PR checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Repository checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Run existing tests and linters
+        shell: bash
+        run: |
+          set -euo pipefail
+          ran=0
+
+          if [[ -f package.json ]]; then
+            if command -v node >/dev/null 2>&1; then
+              if [[ -f package-lock.json ]]; then
+                npm ci
+              elif [[ -f yarn.lock ]]; then
+                corepack enable
+                yarn install --frozen-lockfile
+              elif [[ -f pnpm-lock.yaml ]]; then
+                corepack enable
+                pnpm install --frozen-lockfile
+              else
+                npm install
+              fi
+
+              if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.test ? 0 : 1)"; then
+                npm test
+                ran=1
+              fi
+              if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.lint ? 0 : 1)"; then
+                npm run lint
+                ran=1
+              fi
+            fi
+          fi
+
+          if [[ -f pyproject.toml || -f pytest.ini || -f setup.cfg || -d tests ]]; then
+            if python3 -c "import pytest" >/dev/null 2>&1; then
+              python3 -m pytest
+              ran=1
+            elif [[ -f requirements.txt ]]; then
+              python3 -m pip install -r requirements.txt
+              python3 -m pytest
+              ran=1
+            fi
+          fi
+
+          if [[ -f Makefile ]] && grep -Eq '^test:' Makefile; then
+            make test
+            ran=1
+          fi
+
+          if [[ "$ran" -eq 0 ]]; then
+            echo "No existing tests or linters found; skipping."
+          fi
+
+      - name: Check JavaScript and ESM syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find . -type f \( -name '*.js' -o -name '*.mjs' \) \
+            ! -path './.git/*' \
+            ! -path './node_modules/*' \
+            ! -path './vendor/*' \
+            | sort)
+
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "No .js or .mjs files found."
+            exit 0
+          fi
+
+          status=0
+          for file in "${files[@]}"; do
+            echo "node --check ${file}"
+            if ! node --check "${file}"; then
+              status=1
+            fi
+          done
+          exit "${status}"
+
+      - name: Verify CNAME is present and non-empty
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f CNAME ]]; then
+            echo "No CNAME file in the repository; skipping."
+            exit 0
+          fi
+
+          if [[ ! -s CNAME ]]; then
+            echo "CNAME exists but is empty."
+            exit 1
+          fi
+
+          cname="$(tr -d '[:space:]' < CNAME)"
+          if [[ -z "${cname}" ]]; then
+            echo "CNAME exists but contains only whitespace."
+            exit 1
+          fi
+
+          echo "CNAME is present: ${cname}"
+
+      - name: Verify local HTML links resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import unquote, urlparse
+          import re
+          import sys
+
+          ROOT = Path(".").resolve()
+          SKIP_SCHEMES = {
+              "http",
+              "https",
+              "mailto",
+              "tel",
+              "javascript",
+              "data",
+              "blob",
+              "about",
+          }
+          TEMPLATE_RE = re.compile(
+              r"(\{\{.*?\}\}|\{%.*?%\}|\$\{.*?\}|<%.*?%>|\[\[.*?\]\])",
+              re.DOTALL,
+          )
+          ATTRS = {"href", "src", "poster", "action"}
+
+          class LinkParser(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.links = []
+
+              def handle_starttag(self, tag, attrs):
+                  for name, value in attrs:
+                      if value is None:
+                          continue
+                      attr = name.lower()
+                      if attr in ATTRS:
+                          self.links.append(value.strip())
+                      elif attr == "srcset":
+                          for part in value.split(","):
+                              piece = part.strip()
+                              if piece:
+                                  self.links.append(piece.split()[0])
+
+          def ignored(url: str) -> bool:
+              if not url or url.startswith("#"):
+                  return True
+              if url.startswith("//"):
+                  return True
+              if TEMPLATE_RE.search(url):
+                  return True
+              parsed = urlparse(url)
+              if parsed.scheme.lower() in SKIP_SCHEMES:
+                  return True
+              if parsed.scheme:
+                  return True
+              return False
+
+          def inside_repo(path: Path) -> bool:
+              try:
+                  path.resolve().relative_to(ROOT)
+                  return True
+              except ValueError:
+                  return False
+
+          def candidates(target: Path):
+              paths = [target]
+              if target.suffix == "":
+                  paths.extend(
+                      [
+                          Path(str(target) + ".html"),
+                          Path(str(target) + ".htm"),
+                          target / "index.html",
+                          target / "index.htm",
+                      ]
+                  )
+              if str(target).endswith(("/", "\\")) or target.is_dir():
+                  paths.extend([target / "index.html", target / "index.htm"])
+              return paths
+
+          def resolves(html_file: Path, url: str) -> bool:
+              raw = url.split("#", 1)[0].split("?", 1)[0]
+              raw = unquote(raw)
+              if raw == "":
+                  return True
+              if raw.startswith("/"):
+                  target = (ROOT / raw.lstrip("/")).resolve()
+              else:
+                  target = (html_file.parent / raw).resolve()
+              if not inside_repo(target):
+                  return False
+              return any(inside_repo(candidate) and candidate.exists() for candidate in candidates(target))
+
+          html_files = sorted(
+              path
+              for path in ROOT.rglob("*.html")
+              if ".git" not in path.parts and "node_modules" not in path.parts
+          )
+          if not html_files:
+              print("No HTML files found.")
+              sys.exit(0)
+
+          failures = []
+          checked = 0
+          skipped = 0
+          for html_file in html_files:
+              parser = LinkParser()
+              parser.feed(html_file.read_text(encoding="utf-8", errors="replace"))
+              rel = html_file.relative_to(ROOT)
+              for url in parser.links:
+                  if ignored(url):
+                      skipped += 1
+                      continue
+                  checked += 1
+                  if not resolves(html_file, url):
+                      failures.append(f"{rel}: {url}")
+
+          print(f"Checked {checked} local/relative HTML link(s); skipped {skipped} ignored URL(s).")
+          if failures:
+              print("Broken local HTML links:")
+              for item in failures:
+                  print(f"  {item}")
+              sys.exit(1)
+          print("All local HTML links resolve.")
+          PY
+
+      - name: Scan for committed secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          ROOT = Path(".").resolve()
+          SKIP_DIRS = {".git", "node_modules", "vendor", ".venv", "venv"}
+          SKIP_FILES = {Path(".github/workflows/pr-checks.yml")}
+          TEXT_SUFFIXES = {
+              "",
+              ".html",
+              ".htm",
+              ".css",
+              ".js",
+              ".mjs",
+              ".cjs",
+              ".json",
+              ".md",
+              ".txt",
+              ".yml",
+              ".yaml",
+              ".toml",
+              ".ini",
+              ".cfg",
+              ".env",
+              ".py",
+              ".sh",
+              ".svg",
+              ".xml",
+              ".csv",
+          }
+
+          PATTERNS = [
+              ("private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+              ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+              ("GitHub token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b")),
+              ("GitHub fine-grained token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+              ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+              ("Slack webhook", re.compile(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+")),
+              ("Stripe secret key", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b")),
+              ("OpenAI-style secret", re.compile(r"\bsk-[A-Za-z0-9]{32,}\b")),
+              ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+              ("npm token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
+              ("SendGrid key", re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b")),
+          ]
+
+          findings = []
+          scanned = 0
+          for path in ROOT.rglob("*"):
+              if not path.is_file():
+                  continue
+              rel = path.relative_to(ROOT)
+              if any(part in SKIP_DIRS for part in rel.parts):
+                  continue
+              if rel in SKIP_FILES:
+                  continue
+              if path.suffix.lower() not in TEXT_SUFFIXES and path.name not in {"CNAME", "Makefile"}:
+                  continue
+              try:
+                  text = path.read_text(encoding="utf-8")
+              except (UnicodeDecodeError, OSError):
+                  continue
+              scanned += 1
+              for label, pattern in PATTERNS:
+                  for match in pattern.finditer(text):
+                      line = text.count("\n", 0, match.start()) + 1
+                      findings.append(f"{rel}:{line}: {label}")
+
+          print(f"Scanned {scanned} text file(s) for common secret patterns.")
+          if findings:
+              print("Potential secrets found:")
+              for item in findings:
+                  print(f"  {item}")
+              sys.exit(1)
+          print("No common API keys, private keys, or tokens found.")
+          PY
